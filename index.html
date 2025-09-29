@@ -1,0 +1,245 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>NovaX — Register</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: Arial, sans-serif; background:#0f172a; color:#e6eef8; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0;}
+    .card { background:linear-gradient(180deg,#0b1220, #081026); padding:26px; border-radius:12px; width:360px; box-shadow: 0 10px 30px rgba(2,6,23,0.6); }
+    h2 { margin-top:0; text-align:center; color:#f8fafc; }
+    input { width:100%; padding:10px; margin:8px 0; border-radius:8px; border:1px solid rgba(255,255,255,0.06); background:rgba(255,255,255,0.02); color:#e6eef8; }
+    button { width:100%; padding:11px; margin-top:12px; border-radius:8px; border:none; cursor:pointer; background:#06b6d4; color:#042027; font-weight:700; }
+    small { color: #9fb2c9; }
+    .success { padding:12px; background:#052e2f; border-radius:8px; margin-top:12px; }
+    .key { font-weight:700; color:#ffedd5; }
+    /* VIP area styling */
+    .vip-area { margin-top:14px; padding-top:12px; border-top:1px dashed rgba(255,255,255,0.04); }
+    .vip-btn { background:#f97316; color:#fff; font-weight:700; }
+    .msg { margin-top:8px; padding:8px; border-radius:8px; display:none; }
+    .msg.err { background:#4c0b0b; color:#ffdcdc; }
+    .msg.ok { background:#063f3a; color:#d1ffef; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>NovaX — Register</h2>
+    <form id="form">
+      <input id="fullname" placeholder="Full name" required />
+      <input id="username" placeholder="Username" required />
+      <input id="password" type="password" placeholder="Password (min 6)" required />
+      <input id="password2" type="password" placeholder="Re-enter password" required />
+      <input id="email" type="email" placeholder="Email" required />
+      <input id="phone" placeholder="Phone number" required />
+      <label style="display:flex;align-items:center;margin-top:6px;">
+        <input id="agree" type="checkbox" style="margin-right:8px"/> <small>I agree to terms</small>
+      </label>
+      <button type="submit">Create account</button>
+    </form>
+
+    <!-- VIP login area (optional) -->
+    <div class="vip-area">
+      <input id="vippass" type="password" placeholder="VIP admin pass (optional)" />
+      <button id="vipBtn" class="vip-btn" type="button">Login (VIP)</button>
+      <div id="vipMsg" class="msg"></div>
+    </div>
+
+    <div id="status" style="display:none;" class="success"></div>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/12.3.0/firebase-app.js";
+    import { getDatabase, ref, push, set, get, child, update, runTransaction } from "https://www.gstatic.com/firebasejs/12.3.0/firebase-database.js";
+
+    // ===== replace with your firebase config =========
+    const firebaseConfig = {
+      apiKey: "AIzaSyBzmXHlgEHiXRr8Ylb1FuGG8Csc5W0GSfc",
+      authDomain: "nova-x-cheat.firebaseapp.com",
+      databaseURL: "https://nova-x-cheat-default-rtdb.firebaseio.com",
+      projectId: "nova-x-cheat",
+      storageBucket: "nova-x-cheat.appspot.com",
+      messagingSenderId: "362080674157",
+      appId: "1:362080674157:web:869fd76f9f75b2563e7a64"
+    };
+    const app = initializeApp(firebaseConfig);
+    const db = getDatabase(app);
+
+    // ------- helper: sha256 (returns hex) ----------
+    async function sha256Hex(message) {
+      const enc = new TextEncoder();
+      const data = enc.encode(message);
+      const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+      const hashArray = Array.from(new Uint8Array(hashBuffer));
+      return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    // ------- find unique key between 1..10000 ----------
+    async function assignUniqueKey(uid) {
+      const keysRef = ref(db, 'keys');
+      // try random picks
+      for (let i = 0; i < 5; i++) {
+        const candidate = Math.floor(Math.random() * 10000) + 1;
+        const snap = await get(child(keysRef, String(candidate)));
+        if (!snap.exists()) {
+          // try to set atomically using transaction to avoid race
+          const keyPath = ref(db, `keys/${candidate}`);
+          const res = await runTransaction(keyPath, (current) => {
+            if (current === null) {
+              return { uid: uid, active: true, assignedAt: Date.now() };
+            } else {
+              return; // abort, someone grabbed
+            }
+          });
+          if (res.committed) return candidate;
+        }
+      }
+      // fallback: sequential scan for free key (1..10000)
+      for (let k = 1; k <= 10000; k++) {
+        const keyPath = ref(db, `keys/${k}`);
+        const res = await runTransaction(keyPath, (current) => {
+          if (current === null) {
+            return { uid: uid, active: true, assignedAt: Date.now() };
+          } else {
+            return;
+          }
+        });
+        if (res.committed) return k;
+      }
+      throw new Error('No available keys (limit 10000 reached).');
+    }
+
+    // ------- Check username exists ----------
+    async function usernameExists(username) {
+      const snap = await get(ref(db, `usernames/${username}`));
+      return snap.exists();
+    }
+
+    // ------- create user ----------
+    document.getElementById('form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fullname = document.getElementById('fullname').value.trim();
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const password2 = document.getElementById('password2').value;
+      const email = document.getElementById('email').value.trim();
+      const phone = document.getElementById('phone').value.trim();
+      const agree = document.getElementById('agree').checked;
+
+      if (!fullname || !username || !password || !password2 || !email || !phone) {
+        alert('Fill all fields');
+        return;
+      }
+      if (password.length < 6) { alert('Password min 6 chars'); return; }
+      if (password !== password2) { alert('Passwords do not match'); return; }
+      if (!agree) { alert('You must agree to terms'); return; }
+
+      // username uniqueness
+      if (await usernameExists(username)) {
+        alert('Username already taken');
+        return;
+      }
+
+      // hash password
+      const passwordHash = await sha256Hex(password);
+
+      try {
+        // create uid by push
+        const uref = push(ref(db, 'users_by_id'));
+        const uid = uref.key;
+
+        // assign unique key (1..10000) - writes into /keys/<num>
+        const assignedKey = await assignUniqueKey(uid);
+
+        // user data
+        const userData = {
+          fullname, username, email, phone,
+          passwordHash,
+          key: assignedKey,
+          keyActive: true,
+          banned: false,
+          createdAt: Date.now()
+        };
+
+        // write user and username index atomically (multi-path update)
+        const updates = {};
+        updates[`/users_by_id/${uid}`] = userData;
+        updates[`/usernames/${username}`] = uid;
+        // keys already set by assignUniqueKey via transaction
+
+        await update(ref(db), updates);
+
+        document.getElementById('status').style.display = 'block';
+        document.getElementById('status').innerHTML = `
+          <div>Registration successful! Your key: <span class="key">${assignedKey}</span></div>
+          <div style="margin-top:8px;"><small>Save this key. App will use it to verify you.</small></div>
+        `;
+      } catch (err) {
+        alert('Error: ' + err.message);
+        console.error(err);
+      }
+    });
+
+    // ------- VIP login handling (optional) ----------
+    (function setupVip(){
+      const VIP_SECRET = 'c81ee';
+      const vipInput = document.getElementById('vippass');
+      const vipBtn = document.getElementById('vipBtn');
+      const vipMsg = document.getElementById('vipMsg');
+
+      function clearVipMsg() {
+        vipMsg.style.display = 'none';
+        vipMsg.className = 'msg';
+        vipMsg.textContent = '';
+      }
+
+      function showVipErr(text) {
+        vipMsg.style.display = 'block';
+        vipMsg.className = 'msg err';
+        vipMsg.textContent = text;
+      }
+
+      function showVipOk(text) {
+        vipMsg.style.display = 'block';
+        vipMsg.className = 'msg ok';
+        vipMsg.textContent = text;
+      }
+
+      vipBtn.addEventListener('click', (ev) => {
+        ev.preventDefault(); // prevent any accidental form submit
+        clearVipMsg();
+        try {
+          const v = (vipInput.value || '').trim();
+
+          // If empty: do nothing (optional)
+          if (v === '') {
+            showVipErr('VIP password not entered (optional).');
+            setTimeout(clearVipMsg, 1400);
+            return;
+          }
+
+          // Strict equality check (===)
+          if (v === VIP_SECRET) {
+            showVipOk('VIP correct — opening admin panel...');
+            setTimeout(() => { window.location.href = 'admin.html'; }, 500);
+          } else {
+            showVipErr('You are not VIP');
+            vipInput.value = '';
+            vipInput.focus();
+          }
+        } catch (err) {
+          console.error('VIP handler error:', err);
+          showVipErr('An error occurred. Check console.');
+        }
+      });
+
+      // allow Enter key to trigger VIP login
+      vipInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          vipBtn.click();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
